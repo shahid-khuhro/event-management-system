@@ -3,14 +3,26 @@ const express = require('express');
 const mysql = require('mysql2');
 const cors = require('cors');
 const path = require('path');
+const fs = require('fs');
 const session = require('express-session');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Check required environment variables
-if (!process.env.SESSION_SECRET) {
-    throw new Error('SESSION_SECRET environment variable is required');
+// ============ REQUIRED ENVIRONMENT VARIABLES ============
+
+const requiredEnv = [
+    'DB_HOST',
+    'DB_USER',
+    'DB_PASSWORD',
+    'DB_NAME',
+    'SESSION_SECRET'
+];
+
+for (const key of requiredEnv) {
+    if (!process.env[key]) {
+        throw new Error(`${key} environment variable is required`);
+    }
 }
 
 // ============ MIDDLEWARE ============
@@ -19,10 +31,9 @@ app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
-// Trust Render's HTTPS proxy
+// Trust Render HTTPS proxy
 app.set('trust proxy', 1);
 
-// Session middleware
 app.use(session({
     secret: process.env.SESSION_SECRET,
     resave: false,
@@ -36,44 +47,79 @@ app.use(session({
 
 // ============ DATABASE CONNECTION ============
 
+const caPath = path.join(
+    __dirname,
+    'certificates',
+    'isrgrootx1.pem'
+);
+
+if (!fs.existsSync(caPath)) {
+    throw new Error(`TiDB CA certificate not found: ${caPath}`);
+}
+
 const db = mysql.createConnection({
     host: process.env.DB_HOST,
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME,
-    port: Number(process.env.DB_PORT || 3306)
+    port: Number(process.env.DB_PORT || 4000),
+    ssl: {
+        ca: fs.readFileSync(caPath)
+    }
 });
 
 db.connect((err) => {
     if (err) {
         console.error('Database connection failed:', err.message);
-        return;
+        process.exit(1);
     }
 
-    console.log('Connected to MySQL database');
+    console.log('Connected to TiDB successfully');
+});
+
+// ============ HEALTH CHECK ============
+
+app.get('/api/health', (req, res) => {
+    db.query('SELECT 1', (err) => {
+        if (err) {
+            return res.status(503).json({
+                status: 'error',
+                database: 'disconnected'
+            });
+        }
+
+        res.json({
+            status: 'ok',
+            database: 'connected'
+        });
+    });
 });
 
 // ============ AUTHENTICATION MIDDLEWARE ============
 
 function isAuthenticated(req, res, next) {
     if (req.session.user) {
-        next();
-    } else {
-        res.status(401).json({ error: 'Unauthorized' });
+        return next();
     }
+
+    res.status(401).json({ error: 'Unauthorized' });
 }
 
 function isAdmin(req, res, next) {
-    if (req.session.user && req.session.user.role === 'admin') {
-        next();
-    } else {
-        res.status(403).json({ error: 'Admin access required' });
+    if (
+        req.session.user &&
+        req.session.user.role === 'admin'
+    ) {
+        return next();
     }
+
+    res.status(403).json({
+        error: 'Admin access required'
+    });
 }
 
-// ============ USER AUTHENTICATION ROUTES ============
+// ============ USER REGISTRATION ============
 
-// User registration
 app.post('/api/register', (req, res) => {
     const { username, email, password, phone } = req.body;
 
@@ -84,9 +130,11 @@ app.post('/api/register', (req, res) => {
     }
 
     db.query(
-        'INSERT INTO Users (Username, Email, Password, Phone) VALUES (?, ?, ?, ?)',
-        [username, email, password, phone],
-        (err, result) => {
+        `INSERT INTO Users
+        (Username, Email, Password, Phone)
+        VALUES (?, ?, ?, ?)`,
+        [username, email, password, phone || null],
+        (err) => {
             if (err) {
                 if (err.code === 'ER_DUP_ENTRY') {
                     return res.status(400).json({
@@ -94,7 +142,9 @@ app.post('/api/register', (req, res) => {
                     });
                 }
 
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json({
@@ -104,21 +154,32 @@ app.post('/api/register', (req, res) => {
     );
 });
 
-// User login (admin and regular users)
+// ============ LOGIN ============
+
 app.post('/api/login', (req, res) => {
     const { username, password, role } = req.body;
 
-    // Admin login
+    if (!username || !password) {
+        return res.status(400).json({
+            error: 'Username and password are required'
+        });
+    }
+
     if (role === 'admin') {
         db.query(
             'SELECT * FROM Admins WHERE Username = ?',
             [username],
             (err, results) => {
                 if (err) {
-                    return res.status(500).json({ error: err.message });
+                    return res.status(500).json({
+                        error: err.message
+                    });
                 }
 
-                if (results.length === 0) {
+                if (
+                    results.length === 0 ||
+                    password !== results[0].Password
+                ) {
                     return res.status(401).json({
                         error: 'Invalid admin credentials'
                     });
@@ -126,36 +187,34 @@ app.post('/api/login', (req, res) => {
 
                 const admin = results[0];
 
-                if (password === admin.Password) {
-                    req.session.user = {
-                        id: admin.AdminID,
-                        username: admin.Username,
-                        email: admin.Email,
-                        role: 'admin'
-                    };
+                req.session.user = {
+                    id: admin.AdminID,
+                    username: admin.Username,
+                    email: admin.Email,
+                    role: 'admin'
+                };
 
-                    return res.json({
-                        message: 'Admin login successful',
-                        user: req.session.user
-                    });
-                }
-
-                res.status(401).json({
-                    error: 'Invalid admin credentials'
+                res.json({
+                    message: 'Admin login successful',
+                    user: req.session.user
                 });
             }
         );
     } else {
-        // Regular user login
         db.query(
             'SELECT * FROM Users WHERE Username = ?',
             [username],
             (err, results) => {
                 if (err) {
-                    return res.status(500).json({ error: err.message });
+                    return res.status(500).json({
+                        error: err.message
+                    });
                 }
 
-                if (results.length === 0) {
+                if (
+                    results.length === 0 ||
+                    password !== results[0].Password
+                ) {
                     return res.status(401).json({
                         error: 'Invalid username or password'
                     });
@@ -163,30 +222,25 @@ app.post('/api/login', (req, res) => {
 
                 const user = results[0];
 
-                if (password === user.Password) {
-                    req.session.user = {
-                        id: user.UserID,
-                        username: user.Username,
-                        email: user.Email,
-                        phone: user.Phone,
-                        role: 'user'
-                    };
+                req.session.user = {
+                    id: user.UserID,
+                    username: user.Username,
+                    email: user.Email,
+                    phone: user.Phone,
+                    role: 'user'
+                };
 
-                    return res.json({
-                        message: 'Login successful',
-                        user: req.session.user
-                    });
-                }
-
-                res.status(401).json({
-                    error: 'Invalid username or password'
+                res.json({
+                    message: 'Login successful',
+                    user: req.session.user
                 });
             }
         );
     }
 });
 
-// Logout
+// ============ LOGOUT ============
+
 app.post('/api/logout', (req, res) => {
     req.session.destroy((err) => {
         if (err) {
@@ -203,16 +257,17 @@ app.post('/api/logout', (req, res) => {
     });
 });
 
-// Check session
+// ============ CHECK SESSION ============
+
 app.get('/api/check-session', (req, res) => {
     if (req.session.user) {
-        res.json({
+        return res.json({
             loggedIn: true,
             user: req.session.user
         });
-    } else {
-        res.json({ loggedIn: false });
     }
+
+    res.json({ loggedIn: false });
 });
 
 // ============ EVENT ROUTES ============
@@ -232,14 +287,16 @@ app.get('/api/events', isAuthenticated, (req, res) => {
 
     db.query(query, (err, results) => {
         if (err) {
-            return res.status(500).json({ error: err.message });
+            return res.status(500).json({
+                error: err.message
+            });
         }
 
         res.json(results);
     });
 });
 
-// Add event (admin only)
+// Add event
 app.post('/api/events', isAdmin, (req, res) => {
     const { title, date, location, organizer } = req.body;
 
@@ -250,11 +307,15 @@ app.post('/api/events', isAdmin, (req, res) => {
     }
 
     db.query(
-        'INSERT INTO Events (Title, Date, Location, Organizer) VALUES (?, ?, ?, ?)',
+        `INSERT INTO Events
+        (Title, Date, Location, Organizer)
+        VALUES (?, ?, ?, ?)`,
         [title, date, location, organizer],
         (err, result) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json({
@@ -265,61 +326,76 @@ app.post('/api/events', isAdmin, (req, res) => {
     );
 });
 
-// Delete event (admin only)
+// Delete event
 app.delete('/api/events/:id', isAdmin, (req, res) => {
     db.query(
         'DELETE FROM Events WHERE EventID = ?',
         [req.params.id],
         (err) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
-            }
-
-            res.json({ message: 'Event deleted successfully' });
-        }
-    );
-});
-
-// ============ EVENT REGISTRATION ROUTES ============
-
-// Register user for an event
-app.post('/api/register-for-event', isAuthenticated, (req, res) => {
-    const { eventId } = req.body;
-    const userId = req.session.user.id;
-
-    if (req.session.user.role === 'admin') {
-        return res.status(403).json({
-            error: 'Admins cannot register for events'
-        });
-    }
-
-    db.query(
-        'INSERT INTO User_Registrations (UserID, EventID) VALUES (?, ?)',
-        [userId, eventId],
-        (err, result) => {
-            if (err) {
-                if (err.code === 'ER_DUP_ENTRY') {
-                    return res.status(400).json({
-                        error: 'Already registered for this event'
-                    });
-                }
-
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json({
-                message: 'Successfully registered for event!'
+                message: 'Event deleted successfully'
             });
         }
     );
 });
 
-// Get user's registrations
+// ============ EVENT REGISTRATION ============
+
+// Register for event
+app.post(
+    '/api/register-for-event',
+    isAuthenticated,
+    (req, res) => {
+        const { eventId } = req.body;
+        const userId = req.session.user.id;
+
+        if (req.session.user.role === 'admin') {
+            return res.status(403).json({
+                error: 'Admins cannot register for events'
+            });
+        }
+
+        if (!eventId) {
+            return res.status(400).json({
+                error: 'Event ID is required'
+            });
+        }
+
+        db.query(
+            `INSERT INTO User_Registrations
+            (UserID, EventID)
+            VALUES (?, ?)`,
+            [userId, eventId],
+            (err) => {
+                if (err) {
+                    if (err.code === 'ER_DUP_ENTRY') {
+                        return res.status(400).json({
+                            error: 'Already registered for this event'
+                        });
+                    }
+
+                    return res.status(500).json({
+                        error: err.message
+                    });
+                }
+
+                res.json({
+                    message: 'Successfully registered for event!'
+                });
+            }
+        );
+    }
+);
+
+// Get registrations
 app.get('/api/my-registrations', isAuthenticated, (req, res) => {
-
     if (req.session.user.role === 'admin') {
-
-        // Admin can see all registrations
         const query = `
             SELECT
                 r.*,
@@ -334,38 +410,37 @@ app.get('/api/my-registrations', isAuthenticated, (req, res) => {
 
         db.query(query, (err, results) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json(results);
         });
-
     } else {
-
-        // User sees only their registrations
         const userId = req.session.user.id;
 
-        db.query(
-            `
-                SELECT
-                    r.*,
-                    e.Title AS EventTitle,
-                    e.Date,
-                    e.Location
-                FROM User_Registrations r
-                JOIN Events e ON r.EventID = e.EventID
-                WHERE r.UserID = ?
-                ORDER BY r.RegistrationDate DESC
-            `,
-            [userId],
-            (err, results) => {
-                if (err) {
-                    return res.status(500).json({ error: err.message });
-                }
+        const query = `
+            SELECT
+                r.*,
+                e.Title AS EventTitle,
+                e.Date,
+                e.Location
+            FROM User_Registrations r
+            JOIN Events e ON r.EventID = e.EventID
+            WHERE r.UserID = ?
+            ORDER BY r.RegistrationDate DESC
+        `;
 
-                res.json(results);
+        db.query(query, [userId], (err, results) => {
+            if (err) {
+                return res.status(500).json({
+                    error: err.message
+                });
             }
-        );
+
+            res.json(results);
+        });
     }
 });
 
@@ -382,16 +457,24 @@ app.delete(
         let params;
 
         if (userRole === 'admin') {
-            query = 'DELETE FROM User_Registrations WHERE RegistrationID = ?';
+            query = `
+                DELETE FROM User_Registrations
+                WHERE RegistrationID = ?
+            `;
             params = [registrationId];
         } else {
-            query = 'DELETE FROM User_Registrations WHERE RegistrationID = ? AND UserID = ?';
+            query = `
+                DELETE FROM User_Registrations
+                WHERE RegistrationID = ? AND UserID = ?
+            `;
             params = [registrationId, userId];
         }
 
         db.query(query, params, (err, result) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             if (result.affectedRows === 0) {
@@ -407,15 +490,18 @@ app.delete(
     }
 );
 
-// ============ USER MANAGEMENT (ADMIN ONLY) ============
+// ============ USER MANAGEMENT ============
 
-// Get all users
+// Get users
 app.get('/api/users', isAdmin, (req, res) => {
     db.query(
-        'SELECT UserID, Username, Email, Phone, CreatedAt FROM Users',
+        `SELECT UserID, Username, Email, Phone, CreatedAt
+        FROM Users`,
         (err, results) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json(results);
@@ -423,13 +509,15 @@ app.get('/api/users', isAdmin, (req, res) => {
     );
 });
 
-// Get all attendees
+// Get attendees
 app.get('/api/attendees', isAdmin, (req, res) => {
     db.query(
         'SELECT * FROM Attendees',
         (err, results) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json(results);
@@ -442,11 +530,15 @@ app.post('/api/attendees', isAdmin, (req, res) => {
     const { name, email, phone, eventId } = req.body;
 
     db.query(
-        'INSERT INTO Attendees (Name, Email, Phone, EventID) VALUES (?, ?, ?, ?)',
+        `INSERT INTO Attendees
+        (Name, Email, Phone, EventID)
+        VALUES (?, ?, ?, ?)`,
         [name, email, phone, eventId],
-        (err, result) => {
+        (err) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json({
@@ -463,7 +555,9 @@ app.delete('/api/attendees/:id', isAdmin, (req, res) => {
         [req.params.id],
         (err) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json({
@@ -476,27 +570,25 @@ app.delete('/api/attendees/:id', isAdmin, (req, res) => {
 // ============ STATISTICS ============
 
 app.get('/api/stats', isAuthenticated, (req, res) => {
-
     if (req.session.user.role === 'admin') {
-
         const query = `
             SELECT
                 (SELECT COUNT(*) FROM Events) AS totalEvents,
                 (SELECT COUNT(*) FROM Users) AS totalUsers,
-                (SELECT COUNT(*) FROM User_Registrations) AS totalRegistrations
+                (SELECT COUNT(*) FROM User_Registrations)
+                    AS totalRegistrations
         `;
 
         db.query(query, (err, results) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json(results[0]);
         });
-
     } else {
-
-        // User statistics
         const userId = req.session.user.id;
 
         const query = `
@@ -508,7 +600,9 @@ app.get('/api/stats', isAuthenticated, (req, res) => {
 
         db.query(query, [userId], (err, results) => {
             if (err) {
-                return res.status(500).json({ error: err.message });
+                return res.status(500).json({
+                    error: err.message
+                });
             }
 
             res.json(results[0]);
